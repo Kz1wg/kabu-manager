@@ -80,7 +80,9 @@
       if (outcome.kind === "holdings") {
         const overwriteNote = outcome.replaced_existing ? "(同日データを上書き)" : "";
         pushStatusMessage(
-          `保有株: ${outcome.broker_display_name} / ${outcome.snapshot_date} / ` +
+          `保有株: ${outcome.broker_display_name}` +
+            (outcome.account_scope ? `(${outcome.account_scope})` : "") +
+            ` / ${outcome.snapshot_date} / ` +
             `${outcome.imported_row_count}銘柄を取り込みました ${overwriteNote}`
         );
         await reloadHoldings();
