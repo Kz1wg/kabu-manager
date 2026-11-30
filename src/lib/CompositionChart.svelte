@@ -9,7 +9,7 @@
    *   brokerFilter: "all" または証券会社識別子('sbi' 等)。変更で自動再取得
    */
   import { invoke } from "@tauri-apps/api/core";
-  import * as echarts from "echarts";
+  import { echarts } from "./echarts.js";
 
   let { brokerFilter = "all" } = $props();
 
