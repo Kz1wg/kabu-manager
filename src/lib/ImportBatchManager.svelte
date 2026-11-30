@@ -67,6 +67,13 @@
     importBatches.find((batch) => batch.batch_id === pendingDeleteBatchId) ?? null
   );
 
+  /** e-smartは口座ごとに別バッチなので「e-smart証券(特定)」のように口座を併記する */
+  function formatBrokerWithScope(batch) {
+    return batch.account_scope
+      ? `${batch.broker_display_name}(${batch.account_scope})`
+      : batch.broker_display_name;
+  }
+
   function formatImportedAt(rawDateTimeText) {
     // SQLiteの datetime('now','localtime') 形式 'YYYY-MM-DD HH:MM:SS' をそのまま整形して表示
     return rawDateTimeText.replace("T", " ");
@@ -170,7 +177,7 @@
                 </button>
               </td>
             {/if}
-            <td>{batch.broker_display_name}</td>
+            <td>{formatBrokerWithScope(batch)}</td>
             <td class="numeric">{batch.holding_count}</td>
             <td class="file-name" title={batch.source_file_name ?? ""}>
               {batch.source_file_name ?? "--"}
@@ -193,7 +200,7 @@
     <div class="modal-box">
       <h2>取込履歴を削除しますか?</h2>
       <p>
-        <strong>{targetBatch.broker_display_name} / {targetBatch.snapshot_date}</strong>
+        <strong>{formatBrokerWithScope(targetBatch)} / {targetBatch.snapshot_date}</strong>
         ({targetBatch.holding_count}銘柄分)を削除します。
       </p>
       <p class="warning-text">この操作は取り消せません。</p>

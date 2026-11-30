@@ -59,6 +59,10 @@ pub struct ParsedSnapshot {
     pub broker: Broker,
     /// CSV内から日付を特定できた場合のみ Some (e-smartはタイトル行に令和日付がある)
     pub snapshot_date: Option<chrono::NaiveDate>,
+    /// このCSVがカバーする口座の範囲。取込バッチの上書き単位になる。
+    /// - SBI: 全口座が1ファイルに入るため空文字(全口座)
+    /// - e-smart: 口座ごとに別ファイルのため '特定' / 'NISA成長投資枠' 等
+    pub account_scope: String,
     pub holdings: Vec<ParsedHolding>,
 }
 
@@ -66,9 +70,11 @@ pub struct ParsedSnapshot {
 #[derive(Debug, Serialize)]
 pub struct ImportSummary {
     pub broker_display_name: String,
+    /// 口座スコープ(空文字=全口座)。ParsedSnapshot::account_scope 参照
+    pub account_scope: String,
     pub snapshot_date: String,
     pub imported_row_count: usize,
-    /// 同一日・同一証券会社の既存データを上書きした場合 true
+    /// 同一日・同一証券会社・同一口座スコープの既存データを上書きした場合 true
     pub replaced_existing: bool,
 }
 
@@ -125,6 +131,8 @@ pub struct StockHistoryPoint {
 pub struct ImportBatchSummary {
     pub batch_id: i64,
     pub broker_display_name: String,
+    /// 口座スコープ(空文字=全口座)
+    pub account_scope: String,
     pub snapshot_date: String,
     pub source_file_name: Option<String>,
     pub imported_at: String,

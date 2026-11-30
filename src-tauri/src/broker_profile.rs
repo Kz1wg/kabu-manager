@@ -29,9 +29,11 @@ pub const BROKER_PROFILES: &[BrokerProfile] = &[
     },
     // e-smart証券: 残高照会のCSV。CP932(Shift-JIS)。
     // 先頭に「[ 残高照会 ]- ... 令和NN年MM月DD日」というタイトル行がある。
+    // 口座ごとに別ファイルで、NISAは「買付単価/買付金額」、特定は「取得単価/取得金額」と
+    // 列名が異なるため、判定には両方に共通する「時価評価額」を使う。
     BrokerProfile {
         broker: Broker::Esmart,
-        detection_keywords: &["銘柄名", "銘柄コード", "買付単価"],
+        detection_keywords: &["銘柄名", "銘柄コード", "時価評価額"],
         header_required_columns: &["銘柄名", "銘柄コード", "数量"],
     },
 ];

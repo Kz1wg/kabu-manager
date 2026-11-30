@@ -1,8 +1,10 @@
 //! SQLiteデータベース層
 //!
 //! スキーマ方針(スナップショット型):
-//! - `import_batches`: 取り込み1回 = 1行。「同一日×同一証券会社」でUNIQUE制約を張り、
-//!   再取り込み時は既存バッチを削除(CASCADE)してから登録し直す = 上書き。
+//! - `import_batches`: 取り込み1回 = 1行。「同一日×同一証券会社×同一口座スコープ」で
+//!   UNIQUE制約を張り、再取り込み時は既存バッチを削除(CASCADE)してから登録し直す = 上書き。
+//!   口座スコープはCSVがカバーする口座の範囲(SBI=''(全口座)、e-smart='特定'/'NISA成長投資枠'等)。
+//!   e-smartは口座ごとに別ファイルのため、スコープ単位で「最新」を判定する。
 //! - `holdings`: 保有明細の積み上げ。バッチに従属。
 //! - `stock_master`: 銘柄マスタ。SBIのCSVに含まれる33業種で自動更新され、
 //!   構成比(セクター別)画面のセクター情報源になる。手動編集も想定。
@@ -19,20 +21,42 @@ use crate::models::{
     TradeAnalysis, TradeImportSummary, TradeListItem,
 };
 
-/// スキーマの初期化。アプリ起動時に毎回呼ぶ(冪等)。
-pub fn initialize_database(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(
+/// `import_batches` の定義。新規作成とマイグレーション(テーブル再作成)で共用する。
+fn import_batches_table_definition(table_name: &str) -> String {
+    format!(
         r#"
-        PRAGMA foreign_keys = ON;
-
-        CREATE TABLE IF NOT EXISTS import_batches (
+        CREATE TABLE IF NOT EXISTS {table_name} (
             batch_id         INTEGER PRIMARY KEY AUTOINCREMENT,
             snapshot_date    TEXT NOT NULL,              -- 'YYYY-MM-DD'
             broker           TEXT NOT NULL,              -- 'sbi' | 'esmart'
+            account_scope    TEXT NOT NULL DEFAULT '',   -- ''=全口座 | '特定' | 'NISA成長投資枠' 等
             source_file_name TEXT,
             imported_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-            UNIQUE (snapshot_date, broker)
+            UNIQUE (snapshot_date, broker, account_scope)
         );
+        "#
+    )
+}
+
+/// 「証券会社×口座スコープごとの最新バッチ」のbatch_idを返すサブクエリ。
+/// 保有一覧・構成比・銘柄リストの「現在の保有」判定に使う。
+const LATEST_BATCH_IDS_SQL: &str = "
+    SELECT b.batch_id
+    FROM import_batches AS b
+    WHERE b.snapshot_date = (
+        SELECT MAX(b2.snapshot_date)
+        FROM import_batches AS b2
+        WHERE b2.broker = b.broker
+          AND b2.account_scope = b.account_scope
+    )";
+
+/// スキーマの初期化。アプリ起動時に毎回呼ぶ(冪等)。
+pub fn initialize_database(connection: &Connection) -> rusqlite::Result<()> {
+    migrate_import_batches_account_scope(connection)?;
+    connection.execute_batch(&import_batches_table_definition("import_batches"))?;
+    connection.execute_batch(
+        r#"
+        PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS holdings (
             holding_id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,8 +131,72 @@ pub fn initialize_database(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// 旧スキーマ(`account_scope` 列なし、UNIQUE (snapshot_date, broker))の
+/// `import_batches` を新スキーマへ移行する。UNIQUE制約の変更はALTERでできないため
+/// SQLite公式手順どおり「新テーブル作成→コピー→旧テーブル削除→リネーム」で行う。
+///
+/// 既存バッチの口座スコープ:
+/// - SBI: ''(全口座)
+/// - e-smart: そのバッチの明細の口座区分(正規化済み)を連結したもの
+///   (取り込み時の detect_esmart_account_scope のフォールバックと同じ形式)
+fn migrate_import_batches_account_scope(connection: &Connection) -> rusqlite::Result<()> {
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_batches')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(()); // 新規DB: 新定義で作成される
+    }
+    let has_account_scope_column: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('import_batches') WHERE name = 'account_scope')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_account_scope_column {
+        return Ok(());
+    }
+
+    // 旧テーブルDROP時に holdings がCASCADE削除されないよう、外部キーを一時的に無効化する
+    // (PRAGMA foreign_keys はトランザクション外でしか切り替えられない)
+    connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let migration_result = connection.execute_batch(&format!(
+        r#"
+        BEGIN;
+        {new_table_definition}
+        INSERT INTO import_batches_new
+            (batch_id, snapshot_date, broker, account_scope, source_file_name, imported_at)
+        SELECT
+            b.batch_id,
+            b.snapshot_date,
+            b.broker,
+            CASE
+                WHEN b.broker = 'sbi' THEN ''
+                ELSE COALESCE((
+                    SELECT group_concat(account_type, '・' ORDER BY account_type)
+                    FROM (SELECT DISTINCT h.account_type FROM holdings AS h WHERE h.batch_id = b.batch_id)
+                ), '')
+            END,
+            b.source_file_name,
+            b.imported_at
+        FROM import_batches AS b;
+        DROP TABLE import_batches;
+        ALTER TABLE import_batches_new RENAME TO import_batches;
+        COMMIT;
+        "#,
+        new_table_definition = import_batches_table_definition("import_batches_new"),
+    ));
+    if migration_result.is_err() {
+        // 途中失敗時はロールバック(既にトランザクションが終わっていればエラーは無視)
+        let _ = connection.execute_batch("ROLLBACK;");
+    }
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    migration_result
+}
+
 /// スナップショットをDBへ登録する。
-/// 同一日・同一証券会社の既存バッチがあれば削除してから登録する(上書き動作)。
+/// 同一日・同一証券会社・同一口座スコープの既存バッチがあれば削除してから登録する(上書き動作)。
+/// 口座スコープが異なれば(例: e-smartのNISAと特定)同日でも別バッチとして共存する。
 pub fn replace_snapshot(
     connection: &mut Connection,
     snapshot: &ParsedSnapshot,
@@ -121,14 +209,20 @@ pub fn replace_snapshot(
     let transaction = connection.transaction()?;
 
     let deleted_batch_count = transaction.execute(
-        "DELETE FROM import_batches WHERE snapshot_date = ?1 AND broker = ?2",
-        params![snapshot_date_text, broker_identifier],
+        "DELETE FROM import_batches
+         WHERE snapshot_date = ?1 AND broker = ?2 AND account_scope = ?3",
+        params![snapshot_date_text, broker_identifier, snapshot.account_scope],
     )?;
 
     transaction.execute(
-        "INSERT INTO import_batches (snapshot_date, broker, source_file_name)
-         VALUES (?1, ?2, ?3)",
-        params![snapshot_date_text, broker_identifier, source_file_name],
+        "INSERT INTO import_batches (snapshot_date, broker, account_scope, source_file_name)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            snapshot_date_text,
+            broker_identifier,
+            snapshot.account_scope,
+            source_file_name
+        ],
     )?;
     let batch_id = transaction.last_insert_rowid();
 
@@ -185,15 +279,16 @@ pub fn replace_snapshot(
 
     Ok(ImportSummary {
         broker_display_name: snapshot.broker.display_name().to_owned(),
+        account_scope: snapshot.account_scope.clone(),
         snapshot_date: snapshot_date_text,
         imported_row_count: snapshot.holdings.len(),
         replaced_existing: deleted_batch_count > 0,
     })
 }
 
-/// 保有一覧: 証券会社ごとに最新スナップショットの明細を返す
+/// 保有一覧: 証券会社×口座スコープごとに最新スナップショットの明細を返す
 pub fn fetch_latest_holdings(connection: &Connection) -> rusqlite::Result<Vec<HoldingRecord>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT
             h.broker, h.snapshot_date, h.account_type,
             h.stock_code, h.stock_name, h.quantity,
@@ -201,16 +296,10 @@ pub fn fetch_latest_holdings(connection: &Connection) -> rusqlite::Result<Vec<Ho
             h.profit_loss, h.profit_loss_rate,
             m.sector_33
          FROM holdings AS h
-         INNER JOIN (
-             SELECT broker, MAX(snapshot_date) AS latest_snapshot_date
-             FROM import_batches
-             GROUP BY broker
-         ) AS latest
-             ON latest.broker = h.broker
-            AND latest.latest_snapshot_date = h.snapshot_date
          LEFT JOIN stock_master AS m ON m.stock_code = h.stock_code
-         ORDER BY h.stock_code, h.broker, h.account_type",
-    )?;
+         WHERE h.batch_id IN ({LATEST_BATCH_IDS_SQL})
+         ORDER BY h.stock_code, h.broker, h.account_type"
+    ))?;
 
     let holding_rows = statement.query_map([], |row| {
         let broker_identifier: String = row.get(0)?;
@@ -269,12 +358,12 @@ pub fn fetch_asset_history(
 /// 全履歴からDISTINCTで取るため、売却済み(最新スナップショットに無い)銘柄も
 /// 過去の推移を振り返れる。`is_currently_held` で保有中かどうかを区別する。
 /// `broker_filter` に識別子を渡すと、その証券会社で保有履歴のある銘柄のみ返し、
-/// 保有中判定もその証券会社の最新スナップショット内で評価する。
+/// 保有中判定もその証券会社の最新スナップショット(口座スコープごと)内で評価する。
 pub fn fetch_stock_list(
     connection: &Connection,
     broker_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<StockListItem>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT
             m.stock_code,
             m.stock_name,
@@ -282,14 +371,8 @@ pub fn fetch_stock_list(
             EXISTS (
                 SELECT 1
                 FROM holdings AS h
-                INNER JOIN (
-                    SELECT broker, MAX(snapshot_date) AS latest_snapshot_date
-                    FROM import_batches
-                    GROUP BY broker
-                ) AS latest
-                    ON latest.broker = h.broker
-                   AND latest.latest_snapshot_date = h.snapshot_date
-                WHERE h.stock_code = m.stock_code
+                WHERE h.batch_id IN ({LATEST_BATCH_IDS_SQL})
+                  AND h.stock_code = m.stock_code
                   AND (?1 IS NULL OR h.broker = ?1)
             ) AS is_currently_held
          FROM stock_master AS m
@@ -298,8 +381,8 @@ pub fn fetch_stock_list(
              WHERE stock_code = m.stock_code
                AND (?1 IS NULL OR broker = ?1)
          )
-         ORDER BY m.stock_code",
-    )?;
+         ORDER BY m.stock_code"
+    ))?;
 
     let stock_rows = statement.query_map(params![broker_filter], |row| {
         Ok(StockListItem {
@@ -348,7 +431,8 @@ pub fn fetch_stock_history(
     history_rows.collect()
 }
 
-/// 構成比: 証券会社ごとの最新スナップショットを対象に、銘柄単位で評価額を合算して返す。
+/// 構成比: 証券会社×口座スコープごとの最新スナップショットを対象に、
+/// 銘柄単位で評価額を合算して返す(NISAと特定で同一銘柄を持つ場合も合算される)。
 /// セクターは `stock_master` から引く(SBIのCSV取り込みで自動更新される)。
 /// セクター別の畳み込みはフロント側で行う。
 /// `broker_filter` に識別子を渡すとその証券会社のみ、Noneなら全社合算。
@@ -356,25 +440,19 @@ pub fn fetch_composition(
     connection: &Connection,
     broker_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<CompositionItem>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT
             h.stock_code,
             MAX(h.stock_name),
             MAX(m.sector_33),
             COALESCE(SUM(h.market_value), 0.0)
          FROM holdings AS h
-         INNER JOIN (
-             SELECT broker, MAX(snapshot_date) AS latest_snapshot_date
-             FROM import_batches
-             GROUP BY broker
-         ) AS latest
-             ON latest.broker = h.broker
-            AND latest.latest_snapshot_date = h.snapshot_date
          LEFT JOIN stock_master AS m ON m.stock_code = h.stock_code
-         WHERE (?1 IS NULL OR h.broker = ?1)
+         WHERE h.batch_id IN ({LATEST_BATCH_IDS_SQL})
+           AND (?1 IS NULL OR h.broker = ?1)
          GROUP BY h.stock_code
-         ORDER BY SUM(h.market_value) DESC",
-    )?;
+         ORDER BY SUM(h.market_value) DESC"
+    ))?;
 
     let composition_rows = statement.query_map(params![broker_filter], |row| {
         Ok(CompositionItem {
@@ -397,9 +475,10 @@ pub fn fetch_import_batches(connection: &Connection) -> rusqlite::Result<Vec<Imp
             b.snapshot_date,
             b.source_file_name,
             b.imported_at,
-            (SELECT COUNT(*) FROM holdings AS h WHERE h.batch_id = b.batch_id) AS holding_count
+            (SELECT COUNT(*) FROM holdings AS h WHERE h.batch_id = b.batch_id) AS holding_count,
+            b.account_scope
          FROM import_batches AS b
-         ORDER BY b.snapshot_date DESC, b.broker",
+         ORDER BY b.snapshot_date DESC, b.broker, b.account_scope",
     )?;
 
     let batch_rows = statement.query_map([], |row| {
@@ -410,6 +489,7 @@ pub fn fetch_import_batches(connection: &Connection) -> rusqlite::Result<Vec<Imp
         Ok(ImportBatchSummary {
             batch_id: row.get(0)?,
             broker_display_name,
+            account_scope: row.get(6)?,
             snapshot_date: row.get(2)?,
             source_file_name: row.get(3)?,
             imported_at: row.get(4)?,
@@ -433,7 +513,7 @@ pub fn delete_import_batch(connection: &Connection, batch_id: i64) -> rusqlite::
 pub enum UpdateSnapshotDateError {
     #[error("指定された取込履歴が見つかりませんでした")]
     BatchNotFound,
-    #[error("変更先の日付には既に同じ証券会社の取込履歴が存在します")]
+    #[error("変更先の日付には既に同じ証券会社・口座の取込履歴が存在します")]
     DateAlreadyExists,
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
@@ -443,8 +523,8 @@ pub enum UpdateSnapshotDateError {
 /// `import_batches.snapshot_date` と、非正規化されている `holdings.snapshot_date` の
 /// 両方を同一トランザクションで更新する(fetch_latest_holdings 等が両テーブルの
 /// snapshot_date一致を前提にJOINしているため)。
-/// 変更先の日付に同一証券会社の別バッチが既に存在する場合は
-/// `UNIQUE (snapshot_date, broker)` 制約に抵触するため `DateAlreadyExists` を返す。
+/// 変更先の日付に同一証券会社・同一口座スコープの別バッチが既に存在する場合は
+/// `UNIQUE (snapshot_date, broker, account_scope)` 制約に抵触するため `DateAlreadyExists` を返す。
 pub fn update_import_batch_snapshot_date(
     connection: &mut Connection,
     batch_id: i64,
@@ -989,4 +1069,172 @@ pub fn fetch_trade_analysis(
         stock_items,
         recent_trades,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ParsedHolding;
+
+    fn holding(account_type: &str, stock_code: &str, market_value: f64) -> ParsedHolding {
+        ParsedHolding {
+            account_type: account_type.to_owned(),
+            stock_code: stock_code.to_owned(),
+            stock_name: format!("銘柄{stock_code}"),
+            quantity: 1.0,
+            average_acquisition_price: None,
+            current_price: None,
+            market_value: Some(market_value),
+            acquisition_cost: None,
+            profit_loss: None,
+            profit_loss_rate: None,
+            sector_33: None,
+            sector_detail: None,
+        }
+    }
+
+    fn esmart_snapshot(account_scope: &str, holdings: Vec<ParsedHolding>) -> ParsedSnapshot {
+        ParsedSnapshot {
+            broker: Broker::Esmart,
+            snapshot_date: None,
+            account_scope: account_scope.to_owned(),
+            holdings,
+        }
+    }
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+    }
+
+    #[test]
+    fn nisa_and_specific_batches_coexist_on_same_date() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_database(&connection).unwrap();
+
+        let nisa = esmart_snapshot("NISA成長投資枠", vec![holding("NISA成長投資枠", "2269", 100.0)]);
+        let specific = esmart_snapshot("特定", vec![holding("特定", "2269", 50.0)]);
+
+        let first = replace_snapshot(&mut connection, &nisa, date(30), "Account.csv").unwrap();
+        let second = replace_snapshot(&mut connection, &specific, date(30), "Account_Sp.csv").unwrap();
+        assert!(!first.replaced_existing);
+        assert!(!second.replaced_existing, "別口座スコープは上書きしない");
+
+        // 同じスコープの再取り込みは上書き
+        let again = replace_snapshot(&mut connection, &specific, date(30), "Account_Sp.csv").unwrap();
+        assert!(again.replaced_existing);
+
+        let latest = fetch_latest_holdings(&connection).unwrap();
+        assert_eq!(latest.len(), 2);
+
+        // 同一銘柄は構成比で合算される
+        let composition = fetch_composition(&connection, None).unwrap();
+        assert_eq!(composition.len(), 1);
+        assert_eq!(composition[0].total_market_value, 150.0);
+    }
+
+    #[test]
+    fn latest_is_judged_per_account_scope() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_database(&connection).unwrap();
+
+        let specific = esmart_snapshot("特定", vec![holding("特定", "2269", 50.0)]);
+        let nisa_old = esmart_snapshot("NISA成長投資枠", vec![holding("NISA成長投資枠", "1878", 100.0)]);
+        let nisa_new = esmart_snapshot("NISA成長投資枠", vec![holding("NISA成長投資枠", "1878", 120.0)]);
+
+        replace_snapshot(&mut connection, &specific, date(28), "sp.csv").unwrap();
+        replace_snapshot(&mut connection, &nisa_old, date(28), "nisa.csv").unwrap();
+        replace_snapshot(&mut connection, &nisa_new, date(30), "nisa.csv").unwrap();
+
+        // NISAだけ新しい日付で取り込んでも、特定口座の最新(28日)は残る
+        let latest = fetch_latest_holdings(&connection).unwrap();
+        let mut summary: Vec<(String, String, Option<f64>)> = latest
+            .into_iter()
+            .map(|record| (record.account_type, record.snapshot_date, record.market_value))
+            .collect();
+        summary.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            summary,
+            vec![
+                ("NISA成長投資枠".to_owned(), "2026-11-30".to_owned(), Some(120.0)),
+                ("特定".to_owned(), "2026-11-28".to_owned(), Some(50.0)),
+            ]
+        );
+
+        let stock_list = fetch_stock_list(&connection, Some("esmart")).unwrap();
+        assert!(stock_list.iter().all(|stock| stock.is_currently_held));
+    }
+
+    #[test]
+    fn migrates_old_schema_without_losing_holdings() {
+        let connection = Connection::open_in_memory().unwrap();
+        // 旧スキーマを再現
+        connection
+            .execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE import_batches (
+                    batch_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot_date    TEXT NOT NULL,
+                    broker           TEXT NOT NULL,
+                    source_file_name TEXT,
+                    imported_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    UNIQUE (snapshot_date, broker)
+                );
+                CREATE TABLE holdings (
+                    holding_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id                  INTEGER NOT NULL
+                                              REFERENCES import_batches(batch_id) ON DELETE CASCADE,
+                    snapshot_date             TEXT NOT NULL,
+                    broker                    TEXT NOT NULL,
+                    account_type              TEXT NOT NULL,
+                    stock_code                TEXT NOT NULL,
+                    stock_name                TEXT NOT NULL,
+                    quantity                  REAL NOT NULL,
+                    average_acquisition_price REAL,
+                    current_price             REAL,
+                    market_value              REAL,
+                    acquisition_cost          REAL,
+                    profit_loss               REAL,
+                    profit_loss_rate          REAL
+                );
+                INSERT INTO import_batches (batch_id, snapshot_date, broker) VALUES
+                    (1, '2026-11-29', 'sbi'),
+                    (2, '2026-11-29', 'esmart');
+                INSERT INTO holdings (batch_id, snapshot_date, broker, account_type, stock_code, stock_name, quantity, market_value) VALUES
+                    (1, '2026-11-29', 'sbi', '特定', '8058', '三菱商事', 1, 10),
+                    (1, '2026-11-29', 'sbi', 'NISA成長投資枠', '8058', '三菱商事', 1, 10),
+                    (2, '2026-11-29', 'esmart', 'NISA成長投資枠', '1878', '大東建', 1, 20);
+                "#,
+            )
+            .unwrap();
+
+        initialize_database(&connection).unwrap();
+        // 2回目の起動でも冪等
+        initialize_database(&connection).unwrap();
+
+        let batches = fetch_import_batches(&connection).unwrap();
+        let scopes: Vec<(i64, String)> = batches
+            .iter()
+            .map(|batch| (batch.batch_id, batch.account_scope.clone()))
+            .collect();
+        assert!(scopes.contains(&(1, String::new())));
+        assert!(scopes.contains(&(2, "NISA成長投資枠".to_owned())));
+        assert_eq!(batches.iter().map(|batch| batch.holding_count).sum::<i64>(), 3);
+
+        let foreign_key_violations: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_key_violations, 0);
+        let foreign_keys_enabled: bool = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys_enabled);
+
+        // 移行後も CASCADE 削除が効く
+        delete_import_batch(&connection, 2).unwrap();
+        let remaining_holdings: i64 = connection
+            .query_row("SELECT COUNT(*) FROM holdings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_holdings, 2);
+    }
 }
