@@ -10,6 +10,9 @@
 //! - e-smart証券(残高照会): CP932。先頭に
 //!   `[ 残高照会 ]- 国内株式 （...） -令和08年07月06日(月) ...` というタイトル行があり、
 //!   ここからスナップショット日付を抽出できる。
+//!   口座ごとに別ファイルで、タイトル行の括弧内で口座を判別する
+//!   (例: `（特定預り）` / `（非課税（NISA成長投資枠））`)。
+//!   NISAは「買付単価/買付金額」、特定は「取得単価/取得金額」と列名が異なる。
 
 use std::collections::HashMap;
 
@@ -170,6 +173,17 @@ pub fn numeric_field(
         .find_map(parse_number)
 }
 
+/// 候補の列名を順に試し、最初に数値が取れた値を返す(列名の表記ゆれ対策)
+fn numeric_field_any(
+    record: &csv::StringRecord,
+    header_index_map: &HashMap<String, Vec<usize>>,
+    candidate_column_names: &[&str],
+) -> Option<f64> {
+    candidate_column_names
+        .iter()
+        .find_map(|column_name| numeric_field(record, header_index_map, column_name))
+}
+
 // ---------------------------------------------------------------------------
 // SBI証券
 // ---------------------------------------------------------------------------
@@ -238,6 +252,8 @@ fn parse_sbi_records(
         broker: Broker::Sbi,
         // SBIのポートフォリオCSVには日付が含まれないため、呼び出し側で補完する
         snapshot_date: None,
+        // 全口座(特定・NISA)が1ファイルに含まれる
+        account_scope: String::new(),
         holdings,
     })
 }
@@ -319,10 +335,19 @@ fn parse_esmart_records(
             stock_code,
             stock_name,
             quantity,
-            average_acquisition_price: numeric_field(record, current_header_map, "買付単価"),
+            // NISAファイルは「買付〜」、特定口座ファイルは「取得〜」
+            average_acquisition_price: numeric_field_any(
+                record,
+                current_header_map,
+                &["買付単価", "取得単価"],
+            ),
             current_price: numeric_field(record, current_header_map, "現在値"),
             market_value: numeric_field(record, current_header_map, "時価評価額"),
-            acquisition_cost: numeric_field(record, current_header_map, "買付金額"),
+            acquisition_cost: numeric_field_any(
+                record,
+                current_header_map,
+                &["買付金額", "取得金額"],
+            ),
             profit_loss: numeric_field(record, current_header_map, "評価損益(参考)"),
             profit_loss_rate: numeric_field(record, current_header_map, "評価損益率"),
             sector_33: None,
@@ -337,9 +362,90 @@ fn parse_esmart_records(
         return Err(CsvImportError::NoDataRows);
     }
 
+    let account_scope = detect_esmart_account_scope(full_csv_text, &holdings);
+
     Ok(ParsedSnapshot {
         broker: Broker::Esmart,
         snapshot_date,
+        account_scope,
         holdings,
     })
+}
+
+/// e-smartのCSVがどの口座のものかを判定する。
+/// タイトル行(「残高照会」を含む行)の口座表記を優先し、
+/// 判別できなければ明細行の口座区分(正規化済み)の集合から作る。
+fn detect_esmart_account_scope(full_csv_text: &str, holdings: &[ParsedHolding]) -> String {
+    let title_line = full_csv_text
+        .lines()
+        .find(|line| line.contains("残高照会"))
+        .unwrap_or_default();
+    // 判定順は normalize_account_type と揃える(つみたて/成長 → 特定 → 一般)
+    let scope_from_title = if title_line.contains("つみたて投資枠") {
+        Some("NISAつみたて投資枠")
+    } else if title_line.contains("成長投資枠") {
+        Some("NISA成長投資枠")
+    } else if title_line.contains("特定") {
+        Some("特定")
+    } else if title_line.contains("一般") {
+        Some("一般")
+    } else {
+        None
+    };
+    if let Some(scope) = scope_from_title {
+        return scope.to_owned();
+    }
+
+    let account_types: std::collections::BTreeSet<&str> = holdings
+        .iter()
+        .map(|holding| holding.account_type.as_str())
+        .collect();
+    account_types.into_iter().collect::<Vec<_>>().join("・")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_cp932(text: &str) -> Vec<u8> {
+        encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
+    }
+
+    const ESMART_SPECIFIC_CSV: &str = "\
+[ 残高照会 ]- 国内株式 （特定預り） -令和08年11月30日(日) 21時09分
+銘柄名,銘柄コード,区分,数量,現在値,取得単価,時価評価額,取得金額,評価損益(参考),評価損益率,本決算,中間決算
+明治ＨＤ,2269,特定,1,4640,4688,4640,4688,-48,-1.0,3月末,9月末
+";
+
+    const ESMART_NISA_CSV: &str = "\
+[ 残高照会 ]- 国内株式 （非課税（NISA成長投資枠）） -令和08年11月30日(日) 21時08分
+銘柄名,銘柄コード,区分,数量,現在値,買付単価,時価評価額,買付金額,評価損益(参考),評価損益率,本決算,中間決算
+大東建,1878,非課税（NISA成長投資枠）,16,3294,3342,52704,53472,-768,-1.4,3月末,9月末
+";
+
+    #[test]
+    fn parses_esmart_specific_account_csv() {
+        let snapshot = parse_holdings_csv(&encode_cp932(ESMART_SPECIFIC_CSV)).unwrap();
+        assert_eq!(snapshot.broker, Broker::Esmart);
+        assert_eq!(snapshot.account_scope, "特定");
+        assert_eq!(snapshot.snapshot_date, NaiveDate::from_ymd_opt(2026, 11, 30));
+        let holding = &snapshot.holdings[0];
+        assert_eq!(holding.account_type, "特定");
+        assert_eq!(holding.stock_code, "2269");
+        assert_eq!(holding.average_acquisition_price, Some(4688.0));
+        assert_eq!(holding.acquisition_cost, Some(4688.0));
+        assert_eq!(holding.market_value, Some(4640.0));
+        assert_eq!(holding.profit_loss, Some(-48.0));
+    }
+
+    #[test]
+    fn parses_esmart_nisa_account_csv() {
+        let snapshot = parse_holdings_csv(&encode_cp932(ESMART_NISA_CSV)).unwrap();
+        assert_eq!(snapshot.broker, Broker::Esmart);
+        assert_eq!(snapshot.account_scope, "NISA成長投資枠");
+        let holding = &snapshot.holdings[0];
+        assert_eq!(holding.account_type, "NISA成長投資枠");
+        assert_eq!(holding.average_acquisition_price, Some(3342.0));
+        assert_eq!(holding.acquisition_cost, Some(53472.0));
+    }
 }
